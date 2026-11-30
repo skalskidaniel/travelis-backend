@@ -83,11 +83,11 @@ flowchart LR
 | Operation      | Where                    | Notes                                                     |
 | -------------- | ------------------------ | --------------------------------------------------------- |
 | Sign up        | PWA → Cognito            | Hosted UI or Amplify Auth                                 |
-| Sign in        | PWA → Cognito            | Returns JWT                                               |
-| API calls      | PWA → Backend            | `Authorization: Bearer <JWT>`                             |
+| Sign in        | PWA → Cognito            | Returns an ID token and an access token                   |
+| API calls      | PWA → Backend            | `Authorization: Bearer` — ID token (`aud`) or access token (`client_id`). See [api.md](api.md#cognito-jwt). |
 | Delete account | PWA → `/v2/auth/account` | Backend deletes Cognito user + DynamoDB data + Redis keys |
 
-Protected routes: `/v2/user/*`, `/v2/offers/*`.
+`get_current_user` protects `/v2/auth/account`, `/v2/user/*`, and the authenticated `/v2/offers` routes. `GET /v2/health` and `GET /v2/offers/{cell_id}/{offer_id}` are public.
 
 ## Concurrency model for jobs
 

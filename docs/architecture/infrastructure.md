@@ -110,7 +110,7 @@ No capacity units are configured. Revisit provisioned capacity only if traffic b
 | User Pool  | Email sign-up (`username_attributes = email`) |
 | App Client | Public client (no secret). Flows: user-password, SRP, refresh token |
 | Hosted UI  | Cognito domain `{project}-auth-{account_id}`. Authorization code, scopes `email` `openid` `profile` |
-| JWT        | Validated by FastAPI middleware  |
+| JWT        | `get_current_user` / `CognitoJwtVerifier` (RS256 JWKS). ID and access tokens. See [api.md](api.md#cognito-jwt). |
 
 **Google sign-in** is optional. Both `google_client_id` and `google_client_secret` must be non-empty or the Google identity provider is not created and the app client stays on `COGNITO` only. Callback and logout URLs are `http://localhost:3000`, `FRONTEND_URL`, and the `www.` variant of that origin when the configured URL is not already `www`. Attribute mapping is `email`, `name`, and `username = sub`.
 

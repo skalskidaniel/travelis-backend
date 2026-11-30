@@ -18,11 +18,38 @@ app.include_router(user_router,   prefix="/v2/user")
 | Content-Type  | `application/json`                          |
 | Error format  | `{ "detail": "..." }` (FastAPI default)     |
 | Pagination    | Cursor-based (`cursor`, `limit`)            |
-| Rate limiting | Redis-backed custom Rate Limiter dependency |
+| Rate limiting | Redis fixed window, one counter per path    |
 
 ## Auth — `/v2/auth`
 
 Sign up and sign in happen in the PWA via Cognito directly. Only account deletion goes through the backend. On sign-up confirmation, a Cognito **post-confirmation** trigger provisions the backend `Users` record (default preferences), activates default market cells, and schedules the first match — so there is no client-facing "create account" endpoint. A lazy get-or-create on the first authenticated request is the fallback.
+
+### Cognito JWT
+
+Protected routes depend on `get_current_user` (`HTTPBearer` → `CognitoJwtVerifier`). `GET /v2/health` and `GET /v2/offers/{cell_id}/{offer_id}` do not.
+
+The verifier accepts a Cognito **ID token** or **access token** for `COGNITO_APP_CLIENT_ID`.
+
+| Check | Rule |
+| ----- | ---- |
+| Issuer | `https://cognito-idp.{AWS_REGION}.amazonaws.com/{COGNITO_USER_POOL_ID}` (`AWS_REGION` defaults to `eu-central-1`) |
+| Signing key | JWKS at `{issuer}/.well-known/jwks.json`. Keys are cached on the verifier instance. An unknown `kid` fetches JWKS once more, then fails if the key is still missing. The cache is dropped when the container rebuilds clients for a new event loop. |
+| Algorithm | `RS256` |
+| Required claims | `exp`, `sub`, `token_use` |
+| ID token (`token_use=id`) | `aud` must equal `COGNITO_APP_CLIENT_ID` |
+| Access token (`token_use=access`) | `client_id` must equal `COGNITO_APP_CLIENT_ID` |
+| Other `token_use` | Rejected (`refresh` included) |
+
+PyJWT is called with `verify_aud` off. The ID-token `aud` check and the access-token `client_id` check in the table are the audience rules that run, which is why an access token (no `aud` claim) can pass. The dependency returns `sub`. The shared `httpx` client timeout is 15 seconds, so a slow JWKS fetch fails inside that budget.
+
+| Situation | Status | `detail` |
+| --------- | ------ | -------- |
+| Missing `Authorization`, empty credentials, or a scheme other than `Bearer` | `401` | `Not authenticated`, with `WWW-Authenticate: Bearer` |
+| Bad signature, expiry, issuer, `kid`, `token_use`, audience, or client id | `401` | Verifier message, for example `Invalid token: ...`, `Invalid token audience`, `Invalid token client_id`, `Invalid token_use claim` |
+| JWKS request fails (HTTP error or timeout) | `401` | `Unable to fetch Cognito JWKS: ...` |
+| `COGNITO_USER_POOL_ID` or `COGNITO_APP_CLIENT_ID` unset | `500` | `COGNITO_USER_POOL_ID is not configured` or `COGNITO_APP_CLIENT_ID is not configured` |
+
+A JWKS outage is the same `401` as a bad token. There is no clock leeway on `exp`. After a successful check, the dependency schedules a session touch and does not await it (see [pipeline.md](pipeline.md#session-touch)).
 
 ### `DELETE /v2/auth/account`
 
@@ -294,41 +321,55 @@ No authentication required.
 
 ## Middleware & Rate Limiting
 
-The API implements three security and resource management layers:
+Three separate mechanisms sit in front of route handlers:
 
 1. **CORS:** Restricts API consumption to whitelisted origins (e.g. the PWA).
-2. **JWT Validation:** Verifies AWS Cognito JWT tokens on protected routers.
-3. **Redis-backed Rate Limiting:** Enforces route-level request limits using a custom, fail-open rate limiter.
+2. **JWT validation:** `get_current_user` on protected routes (see [Cognito JWT](#cognito-jwt)).
+3. **Redis rate limiter:** A per-route FastAPI dependency (`RateLimiter`). It fails open.
 
-If a client exceeds their limit, the API returns a `429 Too Many Requests` response with a `Retry-After` header indicating the cooldown period in seconds.
+### Redis key
 
-### Identifier Tracking
+```
+rate_limit:{identifier}:{path}
+```
 
-- **Authenticated Requests:** Identified by the Cognito `sub` (User ID) claim extracted from the `Authorization` header.
-- **Unauthenticated/Public Requests:** Identified by the client's host IP address.
+`path` is `request.url.path` (no query string). Each path has its own counter, so `GET /v2/user/preferences` and `PATCH /v2/user/preferences` do not share the 10/minute budget.
+
+`identifier` is chosen before signature verification:
+
+1. When `Authorization` starts with `Bearer ` and the payload decodes with signature checks off and contains `sub`, the key is `user:{sub}`.
+2. Otherwise the key is `ip:{request.client.host}`, or `ip:unknown` when the ASGI client is missing.
+
+On API Gateway HTTP API (payload `2.0`), Mangum sets that host from `requestContext.http.sourceIp`. Callers behind one NAT share an IP bucket.
+
+The user bucket is chosen from `sub` before `get_current_user` checks the signature, so a token that verification will reject still occupies `user:{sub}`. On `GET /v2/offers/{cell_id}/{offer_id}` (no JWT dependency), the 60/minute IP bucket applies when the request has no decodable `sub`.
+
+The window is fixed. The limiter `INCR`s the key and reads `TTL`. When the count is `1` or the key has no expiry (`TTL == -1`), it sets `EXPIRE` to the route window (60 seconds on every limited route). `INCR` and `EXPIRE` are separate commands, so two concurrent first hits can each refresh the expiry. Over the limit, the response is `429` with `detail` `Too many requests. Please try again later.` and `Retry-After` set to the remaining TTL in seconds.
+
+The limiter allows the request when `RATE_LIMITING_ENABLED` is false (default true), when `redis_client` is missing, or when the Redis commands raise.
 
 ### Configured Rate Limits
 
-| Endpoint Group           | Route                                                                           | Rate Limit   | Identified By |
-| ------------------------ | ------------------------------------------------------------------------------- | ------------ | ------------- |
-| **Authentication**       | `DELETE /v2/auth/account`                                                       | 3 / minute   | User ID       |
-| **User Preferences**     | `GET /v2/user/preferences`<br>`PATCH /v2/user/preferences`                      | 10 / minute  | User ID       |
-| **User Notifications**   | `POST /v2/user/push/enable`<br>`POST /v2/user/push/disable`                     | 10 / minute  | User ID       |
-| **Offers Feed**          | `GET /v2/offers`                                                                | 100 / minute | User ID       |
-| **Offer Details**        | `GET /v2/offers/{offer_id}`                                                     | 100 / minute | User ID       |
-| **Favorites Feed**       | `GET /v2/offers/favorites`                                                      | 100 / minute | User ID       |
-| **Favorite Action**      | `PUT /v2/offers/{offer_id}/favorite`<br>`DELETE /v2/offers/{offer_id}/favorite` | 50 / minute  | User ID       |
-| **Shared Offer Details** | `GET /v2/offers/{cell_id}/{offer_id}`                                           | 60 / minute  | Client IP     |
-| **System**               | `GET /v2/health`                                                                | No Limit     | —             |
+| Endpoint Group           | Route                                                                           | Rate Limit   |
+| ------------------------ | ------------------------------------------------------------------------------- | ------------ |
+| **Authentication**       | `DELETE /v2/auth/account`                                                       | 3 / minute   |
+| **User Preferences**     | `GET /v2/user/preferences`<br>`PATCH /v2/user/preferences`                      | 10 / minute  |
+| **User Notifications**   | `POST /v2/user/push/enable`<br>`POST /v2/user/push/disable`                     | 10 / minute  |
+| **Offers Feed**          | `GET /v2/offers`                                                                | 100 / minute |
+| **Offer Details**        | `GET /v2/offers/{offer_id}`                                                     | 100 / minute |
+| **Favorites Feed**       | `GET /v2/offers/favorites`                                                      | 100 / minute |
+| **Favorite Action**      | `PUT /v2/offers/{offer_id}/favorite`<br>`DELETE /v2/offers/{offer_id}/favorite` | 50 / minute  |
+| **Shared Offer Details** | `GET /v2/offers/{cell_id}/{offer_id}`                                           | 60 / minute  |
+| **System**               | `GET /v2/health`                                                                | No limit     |
 
 ## HTTP status codes
 
-| Code  | Usage                       |
-| ----- | --------------------------- |
-| `200` | Successful read or update   |
-| `204` | Successful delete / no body |
-| `400` | Validation error            |
-| `401` | Missing or invalid JWT      |
-| `404` | Resource not found          |
-| `429` | Rate limited                |
-| `500` | Internal error              |
+| Code  | Usage                                                                      |
+| ----- | -------------------------------------------------------------------------- |
+| `200` | Successful read or update                                                  |
+| `204` | Successful delete / no body                                                |
+| `400` | Validation error                                                           |
+| `401` | Missing bearer token, or JWT rejected (including a failed JWKS fetch)     |
+| `404` | Resource not found                                                         |
+| `429` | Rate limited (`Retry-After` is the remaining window)                       |
+| `500` | Internal error, including unset Cognito pool or app client id              |
